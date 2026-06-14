@@ -25,6 +25,35 @@ discounted food a store offers at end-of-day to reduce waste. The service handle
 
 ---
 
+## Architecture
+
+The service follows **hexagonal architecture (ports & adapters)** with a separate, framework-free domain model — see [ADR 0014](https://github.com/tapok332/foodwise-platform) for the platform-wide decision.
+
+```
+kh.karazin.foodwise.surprisebox/
+├── domain/              # pure Java: SurpriseBox & Reservation aggregates, VO ids, ReservationStatus
+│                        #   — restoreStock, the 15-minute reservation window, status transitions
+├── application/
+│   ├── port/in/         # SurpriseBoxUseCase, ReservationLifecycleUseCase (+ commands)
+│   ├── port/out/        # SurpriseBoxRepository, ReservationRepository, SurpriseBoxEventPublisher
+│   └── usecase/         # SurpriseBoxService, ReservationLifecycleService — @Transactional boundaries
+├── adapter/
+│   ├── in/rest/         # SurpriseBox / Internal controllers, wire DTOs, explicit SurpriseBoxRestMapper
+│   ├── in/kafka/        # SurpriseBoxEventConsumer (order.completed / order.cancelled)
+│   ├── in/scheduler/    # ReservationExpirationScheduler (30 s cadence)
+│   └── out/
+│       ├── persistence/ # JPA entities, Spring Data repos, persistence adapters
+│       ├── client/      # StoreServiceClient (Resilience4j; reserved for store denormalisation)
+│       └── messaging/   # SurpriseBoxEventPublisherAdapter (transactional outbox)
+└── config/              # Spring wiring: security, Kafka, RestClient
+```
+
+Layer rules are enforced by [`HexagonalArchitectureTest`](src/test/java/kh/karazin/foodwise/surprisebox/architecture/HexagonalArchitectureTest.java) (ArchUnit, runs in `gradlew test` and CI): `domain` depends on no framework and no outer layer (the only sanctioned exception is the shared `Money` value object); `application` talks to the outside world only through ports; `@RestController` / `@KafkaListener` / `@Entity` types exist only in their adapter packages.
+
+The oversell guard is deliberately kept at the persistence boundary — an atomic conditional `UPDATE ... WHERE stock > 0` exposed as `SurpriseBoxRepository.decrementStockIfAvailable` — rather than an in-memory aggregate check, so concurrent reservations on the last unit cannot both succeed. The `Reservation` aggregate owns the 15-minute window; `SurpriseBox.restoreStock` handles the expiry / cancellation increment.
+
+---
+
 ## Engineering Highlights
 
 ### Reservation Lifecycle
@@ -36,25 +65,25 @@ stateDiagram-v2
     [*] --> ACTIVE : POST /{boxId}/reserve\nstock atomically decremented
     ACTIVE --> COMPLETED : Kafka order.completed\n(handleOrderCompleted)
     ACTIVE --> CANCELLED : Kafka order.cancelled\n(handleOrderCancelled)
-    ACTIVE --> EXPIRED : ReservationExpirationJob\n(every 30 s)\nstock restored
+    ACTIVE --> EXPIRED : ReservationExpirationScheduler\n(every 30 s)\nstock restored
 ```
 
-Creation path (`SurpriseBoxService.reserveSurpriseBox`):
+Creation path (`SurpriseBoxService.reserve`):
 
 1. Guard: reject if an `ACTIVE` reservation for the same `(boxId, profileId)` pair already exists.
 2. Atomic decrement via native UPDATE `WHERE stock > 0` — returns 0 rows on empty stock → `409`.
 3. Persist `SurpriseBoxReservationEntity` with `expiresAt = now + 15 min`.
 4. Publish `surprise-box.reserved` and `surprise-box.stock-updated` events through `OutboxPublisher`.
 
-Expiry path (`ReservationExpirationJob`, `@Scheduled(fixedDelay = 30_000)`):
+Expiry path (`ReservationExpirationScheduler`, `@Scheduled(fixedDelay = 30_000)` → `ReservationLifecycleService.expireOverdueReservations`):
 
 - Queries all `ACTIVE` reservations whose `expiresAt` is in the past.
 - Sets status `EXPIRED`, increments `box.stock + 1`, publishes `reservation.expired` event.
-- All mutations are in a single `@Transactional` method.
+- All mutations are in a single `@Transactional` use-case method.
 
 ### Oversell Prevention
 
-`SurpriseBoxRepository.decrementStockForAvailableBox` issues a single native SQL UPDATE:
+`SurpriseBoxJpaRepository.decrementStockForAvailableBox` (behind the `SurpriseBoxRepository.decrementStockIfAvailable` port) issues a single native SQL UPDATE:
 
 ```sql
 UPDATE surprise_boxes
@@ -68,7 +97,7 @@ immediately without a separate SELECT, eliminating the TOCTOU race.
 ### Geo-proximity Search
 
 `GET /surprise-boxes?lat=&lng=&radius=` uses the PostgreSQL `earthdistance` + `cube` extensions
-(`SurpriseBoxRepository.findNearbyBoxesWithAvailableStock`). Results are ordered by ascending distance.
+(`SurpriseBoxJpaRepository.findNearbyBoxesWithAvailableStock`). Results are ordered by ascending distance.
 Default radius is 5 000 m; max is 50 000 m (validated with `@Max`).
 
 ### Kafka — Reliability
