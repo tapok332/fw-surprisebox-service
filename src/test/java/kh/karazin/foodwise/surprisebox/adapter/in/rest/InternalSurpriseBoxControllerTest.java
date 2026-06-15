@@ -6,16 +6,23 @@ import kh.karazin.foodwise.common.exception.GlobalExceptionHandler;
 import kh.karazin.foodwise.common.money.Money;
 import kh.karazin.foodwise.common.money.MoneyJacksonModule;
 import kh.karazin.foodwise.surprisebox.application.port.in.SurpriseBoxUseCase;
+import kh.karazin.foodwise.surprisebox.domain.OrderId;
+import kh.karazin.foodwise.surprisebox.domain.ProfileId;
+import kh.karazin.foodwise.surprisebox.domain.Reservation;
+import kh.karazin.foodwise.surprisebox.domain.ReservationId;
+import kh.karazin.foodwise.surprisebox.domain.ReservationStatus;
 import kh.karazin.foodwise.surprisebox.domain.StoreId;
 import kh.karazin.foodwise.surprisebox.domain.SurpriseBox;
 import kh.karazin.foodwise.surprisebox.domain.SurpriseBoxId;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.JacksonJsonHttpMessageConverter;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.time.Instant;
 import java.util.Currency;
 import java.util.UUID;
 
@@ -32,9 +39,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Slice test for {@link InternalSurpriseBoxController}.
  *
  * <p>Standalone {@code MockMvc} per project convention. Locks ADR 0010 contract:
- * {@code InternalSurpriseBoxDto} only (no envelope, no public fields),
- * {@code decrement-stock} returns 204 No Content. The controller maps the domain
- * aggregate returned by the use case to the internal wire DTO.
+ * typed internal DTOs only (no envelope, no public fields). Covers the
+ * order-driven {@code reserve} endpoint (ADR 0015): 200 with
+ * {@code InternalReservationDto}, 409 on no stock, 404 on unknown box.
  */
 class InternalSurpriseBoxControllerTest {
 
@@ -107,23 +114,64 @@ class InternalSurpriseBoxControllerTest {
     }
 
     @Test
-    void decrementStock_returns_204_no_content_no_body() throws Exception {
+    void reserve_returns_typed_InternalReservationDto_without_envelope() throws Exception {
         UUID boxId = UUID.fromString("dddddddd-dddd-dddd-dddd-dddddddddddd");
+        UUID orderId = UUID.fromString("11111111-1111-1111-1111-111111111111");
+        UUID profileId = UUID.fromString("22222222-2222-2222-2222-222222222222");
+        UUID reservationId = UUID.fromString("33333333-3333-3333-3333-333333333333");
+        Instant expiresAt = Instant.parse("2026-06-15T12:00:00Z");
+        Reservation reservation = Reservation.restore(
+                new ReservationId(reservationId), new SurpriseBoxId(boxId), new ProfileId(profileId),
+                new OrderId(orderId), ReservationStatus.ACTIVE, expiresAt);
+        when(surpriseBoxUseCase.reserveForOrder(
+                eq(new SurpriseBoxId(boxId)), eq(new ProfileId(profileId)), eq(new OrderId(orderId))))
+                .thenReturn(reservation);
 
-        mockMvc.perform(post("/internal/surprise-boxes/{boxId}/decrement-stock", boxId))
-                .andExpect(status().isNoContent());
+        mockMvc.perform(post("/internal/surprise-boxes/{boxId}/reserve", boxId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderId\":\"" + orderId + "\",\"profileId\":\"" + profileId + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.reservationId").value(reservationId.toString()))
+                .andExpect(jsonPath("$.boxId").value(boxId.toString()))
+                .andExpect(jsonPath("$.orderId").value(orderId.toString()))
+                .andExpect(jsonPath("$.expiresAt").exists())
+                // no envelope per ADR 0010
+                .andExpect(jsonPath("$.data").doesNotExist())
+                .andExpect(jsonPath("$.success").doesNotExist());
 
-        verify(surpriseBoxUseCase).decrementStock(new SurpriseBoxId(boxId));
+        verify(surpriseBoxUseCase).reserveForOrder(
+                new SurpriseBoxId(boxId), new ProfileId(profileId), new OrderId(orderId));
     }
 
     @Test
-    void decrementStock_returns_409_when_no_stock_available() throws Exception {
+    void reserve_returns_409_when_no_stock_available() throws Exception {
         UUID boxId = UUID.fromString("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
-        org.mockito.Mockito.doThrow(FoodWiseException.errorWithDescription(
-                        FoodWiseErrorCode.RESOURCE_UNAVAILABLE, "No stock available"))
-                .when(surpriseBoxUseCase).decrementStock(new SurpriseBoxId(boxId));
+        UUID orderId = UUID.fromString("44444444-4444-4444-4444-444444444444");
+        UUID profileId = UUID.fromString("55555555-5555-5555-5555-555555555555");
+        when(surpriseBoxUseCase.reserveForOrder(
+                eq(new SurpriseBoxId(boxId)), eq(new ProfileId(profileId)), eq(new OrderId(orderId))))
+                .thenThrow(FoodWiseException.errorWithDescription(
+                        FoodWiseErrorCode.RESOURCE_UNAVAILABLE, "No stock available for surprise box: " + boxId));
 
-        mockMvc.perform(post("/internal/surprise-boxes/{boxId}/decrement-stock", boxId))
+        mockMvc.perform(post("/internal/surprise-boxes/{boxId}/reserve", boxId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderId\":\"" + orderId + "\",\"profileId\":\"" + profileId + "\"}"))
                 .andExpect(status().isConflict());
+    }
+
+    @Test
+    void reserve_returns_404_when_box_unknown() throws Exception {
+        UUID boxId = UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff");
+        UUID orderId = UUID.fromString("66666666-6666-6666-6666-666666666666");
+        UUID profileId = UUID.fromString("77777777-7777-7777-7777-777777777777");
+        when(surpriseBoxUseCase.reserveForOrder(
+                eq(new SurpriseBoxId(boxId)), eq(new ProfileId(profileId)), eq(new OrderId(orderId))))
+                .thenThrow(FoodWiseException.errorWithDescription(
+                        FoodWiseErrorCode.ENTITY_NOT_FOUND, "Surprise box not found: " + boxId));
+
+        mockMvc.perform(post("/internal/surprise-boxes/{boxId}/reserve", boxId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderId\":\"" + orderId + "\",\"profileId\":\"" + profileId + "\"}"))
+                .andExpect(status().isNotFound());
     }
 }

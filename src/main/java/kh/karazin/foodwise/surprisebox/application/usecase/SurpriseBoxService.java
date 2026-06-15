@@ -7,6 +7,7 @@ import kh.karazin.foodwise.surprisebox.application.port.in.SurpriseBoxUseCase;
 import kh.karazin.foodwise.surprisebox.application.port.out.ReservationRepository;
 import kh.karazin.foodwise.surprisebox.application.port.out.SurpriseBoxEventPublisher;
 import kh.karazin.foodwise.surprisebox.application.port.out.SurpriseBoxRepository;
+import kh.karazin.foodwise.surprisebox.domain.OrderId;
 import kh.karazin.foodwise.surprisebox.domain.ProfileId;
 import kh.karazin.foodwise.surprisebox.domain.Reservation;
 import kh.karazin.foodwise.surprisebox.domain.StoreId;
@@ -64,21 +65,41 @@ class SurpriseBoxService implements SurpriseBoxUseCase {
                     FoodWiseErrorCode.DUPLICATE_REQUEST, "Active reservation already exists for this box");
         }
 
-        // Atomic, oversell-safe decrement.
+        return decrementAndReserve(box, Reservation.open(boxId, profileId), profileId);
+    }
+
+    @Override
+    @Transactional
+    public Reservation reserveForOrder(SurpriseBoxId boxId, ProfileId profileId, OrderId orderId) {
+        // No profile-scoped duplicate guard: each order holds its own unit, so a
+        // profile may legitimately have several order-linked reservations for a box.
+        SurpriseBox box = getById(boxId);
+        return decrementAndReserve(box, Reservation.openForOrder(boxId, profileId, orderId), profileId);
+    }
+
+    /**
+     * Shared oversell-safe reserve path: atomic conditional decrement (the real
+     * concurrency guard lives in the port's native UPDATE), then persist the
+     * reservation and publish {@code surprise-box.reserved} carrying the
+     * reservation's order id (or null for standalone).
+     */
+    private Reservation decrementAndReserve(SurpriseBox box, Reservation reservation, ProfileId profileId) {
+        SurpriseBoxId boxId = box.id();
         if (!boxRepository.decrementStockIfAvailable(boxId)) {
             throw FoodWiseException.errorWithDescription(
                     FoodWiseErrorCode.RESOURCE_UNAVAILABLE, "No stock available for surprise box: " + boxId.value());
         }
 
-        Reservation reservation = reservationRepository.save(Reservation.open(boxId, profileId));
+        Reservation saved = reservationRepository.save(reservation);
 
         int previousStock = box.stock();
         int newStock = previousStock - 1;
-        eventPublisher.boxReserved(reservation, box.storeId(), previousStock, newStock);
+        eventPublisher.boxReserved(saved, box.storeId(), previousStock, newStock);
 
-        log.info("Reserved surprise box {} for profile {}, reservation {}",
-                boxId.value(), profileId.value(), reservation.id().value());
-        return reservation;
+        log.info("Reserved surprise box {} for profile {}, reservation {}{}",
+                boxId.value(), profileId.value(), saved.id().value(),
+                saved.orderId().map(o -> " (order " + o.value() + ")").orElse(""));
+        return saved;
     }
 
     @Override
@@ -104,14 +125,5 @@ class SurpriseBoxService implements SurpriseBoxUseCase {
         SurpriseBox saved = boxRepository.save(box);
         log.info("Created surprise box {} for store {}", saved.id().value(), saved.storeId().value());
         return saved;
-    }
-
-    @Override
-    @Transactional
-    public void decrementStock(SurpriseBoxId boxId) {
-        if (!boxRepository.decrementStockIfAvailable(boxId)) {
-            throw FoodWiseException.errorWithDescription(
-                    FoodWiseErrorCode.RESOURCE_UNAVAILABLE, "No stock available for surprise box: " + boxId.value());
-        }
     }
 }

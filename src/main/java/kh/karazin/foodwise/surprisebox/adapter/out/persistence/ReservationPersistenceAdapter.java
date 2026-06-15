@@ -1,6 +1,7 @@
 package kh.karazin.foodwise.surprisebox.adapter.out.persistence;
 
 import kh.karazin.foodwise.surprisebox.application.port.out.ReservationRepository;
+import kh.karazin.foodwise.surprisebox.domain.OrderId;
 import kh.karazin.foodwise.surprisebox.domain.ProfileId;
 import kh.karazin.foodwise.surprisebox.domain.Reservation;
 import kh.karazin.foodwise.surprisebox.domain.ReservationId;
@@ -42,6 +43,13 @@ class ReservationPersistenceAdapter implements ReservationRepository {
     }
 
     @Override
+    public List<Reservation> findByOrderId(OrderId orderId) {
+        return reservationJpaRepository.findByOrderId(orderId.value()).stream()
+                .map(ReservationPersistenceAdapter::toDomain)
+                .toList();
+    }
+
+    @Override
     public Reservation save(Reservation reservation) {
         SurpriseBoxReservationEntity entity =
                 reservation.id() == null ? newEntity(reservation) : reconcile(reservation);
@@ -52,6 +60,7 @@ class ReservationPersistenceAdapter implements ReservationRepository {
         return SurpriseBoxReservationEntity.builder()
                 .box(boxJpaRepository.getReferenceById(reservation.boxId().value()))
                 .profileId(reservation.profileId().value())
+                .orderId(reservation.orderId().map(OrderId::value).orElse(null))
                 .status(reservation.status())
                 .expiresAt(reservation.expiresAt())
                 .build();
@@ -70,10 +79,12 @@ class ReservationPersistenceAdapter implements ReservationRepository {
     }
 
     private static Reservation toDomain(SurpriseBoxReservationEntity entity) {
+        OrderId orderId = entity.getOrderId() == null ? null : new OrderId(entity.getOrderId());
         return Reservation.restore(
                 new ReservationId(entity.getId()),
                 new SurpriseBoxId(entity.getBox().getId()),
                 new ProfileId(entity.getProfileId()),
+                orderId,
                 entity.getStatus(),
                 entity.getExpiresAt());
     }

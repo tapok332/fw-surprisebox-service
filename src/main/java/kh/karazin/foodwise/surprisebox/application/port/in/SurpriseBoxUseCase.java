@@ -1,5 +1,6 @@
 package kh.karazin.foodwise.surprisebox.application.port.in;
 
+import kh.karazin.foodwise.surprisebox.domain.OrderId;
 import kh.karazin.foodwise.surprisebox.domain.ProfileId;
 import kh.karazin.foodwise.surprisebox.domain.Reservation;
 import kh.karazin.foodwise.surprisebox.domain.StoreId;
@@ -20,11 +21,14 @@ public interface SurpriseBoxUseCase {
     /** A single box, or ENTITY_NOT_FOUND. Used by both the public and internal lanes. */
     SurpriseBox getById(SurpriseBoxId boxId);
 
-    /** Reserves a box for a profile (oversell-safe). */
+    /** Reserves a box for a profile, standalone / profile-scoped (oversell-safe). */
     Reservation reserve(SurpriseBoxId boxId, ProfileId profileId);
 
-    SurpriseBox createBox(CreateSurpriseBoxCommand command);
+    /**
+     * Reserves a box for an order awaiting payment (oversell-safe). The
+     * reservation is order-linked so its expiry can cancel the order (ADR 0015).
+     */
+    Reservation reserveForOrder(SurpriseBoxId boxId, ProfileId profileId, OrderId orderId);
 
-    /** Decrements stock directly (internal call from order-service). */
-    void decrementStock(SurpriseBoxId boxId);
+    SurpriseBox createBox(CreateSurpriseBoxCommand command);
 }

@@ -1,9 +1,11 @@
 package kh.karazin.foodwise.surprisebox.adapter.in.rest;
 
 import kh.karazin.foodwise.common.dto.internal.InternalLocationDto;
+import kh.karazin.foodwise.common.dto.internal.InternalReservationDto;
 import kh.karazin.foodwise.common.dto.internal.InternalSurpriseBoxDto;
 import kh.karazin.foodwise.common.dto.internal.InternalSurpriseBoxDto.StoreRef;
 import kh.karazin.foodwise.surprisebox.application.port.in.CreateSurpriseBoxCommand;
+import kh.karazin.foodwise.surprisebox.domain.OrderId;
 import kh.karazin.foodwise.surprisebox.domain.Reservation;
 import kh.karazin.foodwise.surprisebox.domain.StoreId;
 import kh.karazin.foodwise.surprisebox.domain.SurpriseBox;
@@ -53,6 +55,18 @@ final class SurpriseBoxRestMapper {
                 box.imageUrl(),
                 new StoreRef(box.storeId().value(), box.storeName()),
                 location);
+    }
+
+    /**
+     * Internal wire shape for an order-linked reservation (ADR 0010 / 0015).
+     * {@code orderId} is always present here — this maps order-driven reservations.
+     */
+    static InternalReservationDto toInternalReservationDto(Reservation reservation) {
+        return new InternalReservationDto(
+                reservation.id().value(),
+                reservation.boxId().value(),
+                reservation.orderId().map(OrderId::value).orElse(null),
+                reservation.expiresAt());
     }
 
     static ReservationResponse toReservationResponse(Reservation reservation) {

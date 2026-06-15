@@ -59,4 +59,39 @@ class ReservationTest {
         assertThat(reservation.belongsTo(owner)).isTrue();
         assertThat(reservation.belongsTo(new ProfileId(UUID.randomUUID()))).isFalse();
     }
+
+    @Test
+    void open_hasNoOrderLink() {
+        assertThat(open().orderId()).isEmpty();
+    }
+
+    @Test
+    void openForOrder_startsActive_withOrderLink_andFifteenMinuteWindow() {
+        OrderId orderId = new OrderId(UUID.randomUUID());
+        Reservation reservation = Reservation.openForOrder(
+                new SurpriseBoxId(UUID.randomUUID()), new ProfileId(UUID.randomUUID()), orderId);
+
+        assertThat(reservation.status()).isEqualTo(ReservationStatus.ACTIVE);
+        assertThat(reservation.orderId()).contains(orderId);
+        assertThat(reservation.expiresAt())
+                .isAfterOrEqualTo(Instant.now().plus(Reservation.RESERVATION_MINUTES, ChronoUnit.MINUTES).minusSeconds(5));
+    }
+
+    @Test
+    void holdsStock_trueWhileActiveOrCompleted_falseOnceReleased() {
+        Reservation active = open();
+        assertThat(active.holdsStock()).isTrue();
+
+        Reservation completed = open();
+        completed.complete();
+        assertThat(completed.holdsStock()).isTrue();
+
+        Reservation expired = open();
+        expired.expire();
+        assertThat(expired.holdsStock()).isFalse();
+
+        Reservation cancelled = open();
+        cancelled.cancel();
+        assertThat(cancelled.holdsStock()).isFalse();
+    }
 }

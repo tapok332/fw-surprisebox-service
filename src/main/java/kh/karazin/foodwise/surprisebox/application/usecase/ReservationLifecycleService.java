@@ -1,10 +1,10 @@
 package kh.karazin.foodwise.surprisebox.application.usecase;
 
-import kh.karazin.foodwise.surprisebox.application.port.in.CancelledBoxItem;
 import kh.karazin.foodwise.surprisebox.application.port.in.ReservationLifecycleUseCase;
 import kh.karazin.foodwise.surprisebox.application.port.out.ReservationRepository;
 import kh.karazin.foodwise.surprisebox.application.port.out.SurpriseBoxEventPublisher;
 import kh.karazin.foodwise.surprisebox.application.port.out.SurpriseBoxRepository;
+import kh.karazin.foodwise.surprisebox.domain.OrderId;
 import kh.karazin.foodwise.surprisebox.domain.ProfileId;
 import kh.karazin.foodwise.surprisebox.domain.Reservation;
 import kh.karazin.foodwise.surprisebox.domain.SurpriseBox;
@@ -73,20 +73,29 @@ class ReservationLifecycleService implements ReservationLifecycleUseCase {
 
     @Override
     @Transactional
-    public void restoreStockAndCancelReservations(List<CancelledBoxItem> items, ProfileId profileId) {
-        for (CancelledBoxItem item : items) {
-            boxRepository.findById(item.boxId()).ifPresent(box -> {
-                box.restoreStock(item.quantity());
-                boxRepository.save(box);
-                log.info("Restored {} stock for box {}", item.quantity(), box.id().value());
-            });
-        }
+    public void cancelReservationsForOrder(OrderId orderId) {
+        for (Reservation reservation : reservationRepository.findByOrderId(orderId)) {
+            // Restore stock only when the reservation still holds it. An already
+            // EXPIRED reservation (scheduler beat us) — or a redelivered cancel —
+            // has already released its unit, so skipping keeps stock single-sourced.
+            if (!reservation.holdsStock()) {
+                log.debug("Reservation {} already released stock ({}), skipping cancel",
+                        reservation.id().value(), reservation.status());
+                continue;
+            }
 
-        activeReservationsForProfile(profileId).forEach(reservation -> {
+            SurpriseBox box = boxRepository.findById(reservation.boxId())
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Box missing for reservation: " + reservation.id().value()));
+            box.restoreStock(1);
+            boxRepository.save(box);
+
             reservation.cancel();
             reservationRepository.save(reservation);
-            log.info("Cancelled reservation {}", reservation.id().value());
-        });
+
+            log.info("Cancelled reservation {} and restored stock for box {} (order {})",
+                    reservation.id().value(), reservation.boxId().value(), orderId.value());
+        }
     }
 
     private List<Reservation> activeReservationsForProfile(ProfileId profileId) {

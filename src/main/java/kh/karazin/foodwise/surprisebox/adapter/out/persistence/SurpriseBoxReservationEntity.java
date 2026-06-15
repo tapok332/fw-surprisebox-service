@@ -35,6 +35,10 @@ public class SurpriseBoxReservationEntity {
     @Column(name = "profile_id", nullable = false)
     private UUID profileId;
 
+    /** Null for standalone reservations; set for order-driven ones (ADR 0015). */
+    @Column(name = "order_id")
+    private UUID orderId;
+
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
     @Builder.Default

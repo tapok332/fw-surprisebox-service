@@ -21,7 +21,7 @@ discounted food a store offers at end-of-day to reduce waste. The service handle
 - Atomic stock management that prevents overselling under concurrent load.
 - Time-bounded reservations with automatic expiry and stock restoration.
 - Publishing domain events to downstream services via the Transactional Outbox pattern.
-- An internal lane (no gateway exposure) for order-service to query box details and decrement stock on confirmed orders.
+- An internal lane (no gateway exposure) for order-service to query box details and reserve a box for an order awaiting payment ([ADR 0015](../docs/decisions/0015-reserve-then-order-saga.md)).
 
 ---
 
@@ -62,18 +62,19 @@ A reservation has four terminal states: `ACTIVE → COMPLETED | EXPIRED | CANCEL
 
 ```mermaid
 stateDiagram-v2
-    [*] --> ACTIVE : POST /{boxId}/reserve\nstock atomically decremented
+    [*] --> ACTIVE : reserve (standalone or order-driven)\nstock atomically decremented
     ACTIVE --> COMPLETED : Kafka order.completed\n(handleOrderCompleted)
-    ACTIVE --> CANCELLED : Kafka order.cancelled\n(handleOrderCancelled)
+    ACTIVE --> CANCELLED : Kafka order.cancelled\n(order-scoped, restore-once)
     ACTIVE --> EXPIRED : ReservationExpirationScheduler\n(every 30 s)\nstock restored
+    COMPLETED --> CANCELLED : Kafka order.cancelled\n(refund / cancel after payment)
 ```
 
-Creation path (`SurpriseBoxService.reserve`):
+Two creation paths share the oversell-safe core (`SurpriseBoxService.decrementAndReserve`):
 
-1. Guard: reject if an `ACTIVE` reservation for the same `(boxId, profileId)` pair already exists.
-2. Atomic decrement via native UPDATE `WHERE stock > 0` — returns 0 rows on empty stock → `409`.
-3. Persist `SurpriseBoxReservationEntity` with `expiresAt = now + 15 min`.
-4. Publish `surprise-box.reserved` and `surprise-box.stock-updated` events through `OutboxPublisher`.
+- **Standalone** (`reserve`, `POST /{boxId}/reserve`): rejects if an `ACTIVE` reservation already exists for the `(boxId, profileId)` pair; `orderId` is `null`.
+- **Order-driven** (`reserveForOrder`, internal `POST /{boxId}/reserve`): no duplicate guard (each order holds its own unit); the reservation is linked to the order via `order_id` ([ADR 0015](../docs/decisions/0015-reserve-then-order-saga.md)).
+
+Both then: atomic decrement via native UPDATE `WHERE stock > 0` (0 rows → `409`); persist with `expiresAt = now + 15 min`; publish `surprise-box.reserved` (carrying the reservation's `orderId`) and `surprise-box.stock-updated` through `OutboxPublisher`. A reservation **holds** stock while `ACTIVE`/`COMPLETED` and **releases** it exactly once on transition to `EXPIRED`/`CANCELLED` — keeping stock single-sourced.
 
 Expiry path (`ReservationExpirationScheduler`, `@Scheduled(fixedDelay = 30_000)` → `ReservationLifecycleService.expireOverdueReservations`):
 
@@ -141,7 +142,7 @@ intentionally absent. The schema is the contract between services, not the publi
 | `POST` | `/surprise-boxes` | `ADMIN` role | Create box (seed / admin) |
 | `POST` | `/surprise-boxes/{boxId}/reserve` | JWT + `X-User-Id` header | Reserve a box |
 | `GET` | `/internal/surprise-boxes/{boxId}` | Internal secret header | Typed internal lookup (order-service) |
-| `POST` | `/internal/surprise-boxes/{boxId}/decrement-stock` | Internal secret header | Stock decrement on order confirm |
+| `POST` | `/internal/surprise-boxes/{boxId}/reserve` | Internal secret header | Order-driven reservation: holds stock for an order awaiting payment ([ADR 0015](../docs/decisions/0015-reserve-then-order-saga.md)) |
 
 Gateway routes all `/surprise-boxes/**` traffic to port `8084`. `/internal/**` is not exposed through the
 gateway; calls originate service-to-service with the `INTERNAL_SERVICE_SECRET` header.
@@ -154,22 +155,22 @@ gateway; calls originate service-to-service with the `INTERNAL_SERVICE_SECRET` h
 
 | Topic | Trigger |
 |-------|---------|
-| `surprise-box.reserved` | Successful reservation (`BoxReservedPayload`) |
+| `surprise-box.reserved` | Successful reservation (`BoxReservedPayload`; `orderId` set for order-driven reservations, `null` for standalone) |
 | `surprise-box.stock-updated` | Any stock change (`StockUpdatedPayload`) |
-| `reservation.expired` | Scheduler expires a stale reservation (`ReservationExpiredPayload`) |
+| `reservation.expired` | Scheduler expires a stale reservation (`ReservationExpiredPayload`; carries `orderId` so order-service can cancel the order) |
 
 ### Consumed
 
 | Topic | Handler | Effect |
 |-------|---------|--------|
 | `order.completed` | `SurpriseBoxEventConsumer.handleOrderCompleted` | Marks active reservation `COMPLETED` |
-| `order.cancelled` | `SurpriseBoxEventConsumer.handleOrderCancelled` | Restores stock, marks reservation `CANCELLED` |
+| `order.cancelled` | `SurpriseBoxEventConsumer.handleOrderCancelled` | Order-scoped: cancels the order's reservation and restores its stock — restore-once, so the expiry → cancel loop never double-restores ([ADR 0015](../docs/decisions/0015-reserve-then-order-saga.md)) |
 
 ---
 
 ## Data Model
 
-Schema `public`, database `foodwise_surprisebox`. Two main tables managed by Flyway (`V1`):
+Schema `public`, database `foodwise_surprisebox`. Two main tables managed by Flyway (`V1`, `V2`):
 
 **`surprise_boxes`**
 
@@ -194,6 +195,7 @@ Schema `public`, database `foodwise_surprisebox`. Two main tables managed by Fly
 | `profile_id` | `UUID` | Owner; no FK (cross-schema) |
 | `status` | `VARCHAR(50)` | `ACTIVE | COMPLETED | EXPIRED | CANCELLED` |
 | `expires_at` | `TIMESTAMPTZ` | Partial index `WHERE status = 'ACTIVE'` |
+| `order_id` | `UUID` | Nullable — set for order-driven reservations (`V2`, ADR 0015); partial index `WHERE order_id IS NOT NULL` |
 
 Additional tables: `outbox_events` (Transactional Outbox), `processed_events` (idempotency dedup).
 

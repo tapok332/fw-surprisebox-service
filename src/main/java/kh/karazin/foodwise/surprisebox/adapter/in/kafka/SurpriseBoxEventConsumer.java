@@ -5,10 +5,9 @@ import kh.karazin.foodwise.common.event.EventTopics;
 import kh.karazin.foodwise.common.event.payload.OrderCancelledPayload;
 import kh.karazin.foodwise.common.event.payload.OrderCompletedPayload;
 import kh.karazin.foodwise.common.idempotency.IdempotentConsumer;
-import kh.karazin.foodwise.surprisebox.application.port.in.CancelledBoxItem;
 import kh.karazin.foodwise.surprisebox.application.port.in.ReservationLifecycleUseCase;
+import kh.karazin.foodwise.surprisebox.domain.OrderId;
 import kh.karazin.foodwise.surprisebox.domain.ProfileId;
-import kh.karazin.foodwise.surprisebox.domain.SurpriseBoxId;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -17,8 +16,6 @@ import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.json.JsonMapper;
-
-import java.util.List;
 
 /**
  * Kafka consumer for order events affecting surprise box reservations. Driving
@@ -58,7 +55,8 @@ public class SurpriseBoxEventConsumer {
     }
 
     /**
-     * Handle order.cancelled: restore stock and cancel the profile's reservations.
+     * Handle order.cancelled: cancel the order's reservations and restore their
+     * stock (order-scoped, restore-once — ADR 0015).
      *
      * <p>Ack semantics identical to {@link #handleOrderCompleted}: success acks,
      * failure rethrows to {@code KafkaErrorHandlerConfig} → retry → DLT.
@@ -70,13 +68,7 @@ public class SurpriseBoxEventConsumer {
         idempotentConsumer.processIfNew(event.eventId(), event.eventType(), () -> {
             var payload = objectMapper.convertValue(event.payload(), OrderCancelledPayload.class);
             log.info("Processing order.cancelled for order {}", payload.orderId());
-            List<CancelledBoxItem> items = payload.items() == null ? List.of()
-                    : payload.items().stream()
-                            .map(item -> new CancelledBoxItem(
-                                    new SurpriseBoxId(item.surpriseBoxId()), item.quantity()))
-                            .toList();
-            reservationLifecycleUseCase.restoreStockAndCancelReservations(
-                    items, new ProfileId(payload.profileId()));
+            reservationLifecycleUseCase.cancelReservationsForOrder(new OrderId(payload.orderId()));
         });
         ack.acknowledge();
     }

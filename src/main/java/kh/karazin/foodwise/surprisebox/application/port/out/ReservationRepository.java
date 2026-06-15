@@ -1,5 +1,6 @@
 package kh.karazin.foodwise.surprisebox.application.port.out;
 
+import kh.karazin.foodwise.surprisebox.domain.OrderId;
 import kh.karazin.foodwise.surprisebox.domain.ProfileId;
 import kh.karazin.foodwise.surprisebox.domain.Reservation;
 import kh.karazin.foodwise.surprisebox.domain.SurpriseBoxId;
@@ -17,6 +18,9 @@ public interface ReservationRepository {
 
     /** ACTIVE reservations whose {@code expiresAt} is before the given instant. */
     List<Reservation> findActiveExpiringBefore(Instant before);
+
+    /** All reservations linked to the given order (order-scoped compensation, ADR 0015). */
+    List<Reservation> findByOrderId(OrderId orderId);
 
     Reservation save(Reservation reservation);
 }

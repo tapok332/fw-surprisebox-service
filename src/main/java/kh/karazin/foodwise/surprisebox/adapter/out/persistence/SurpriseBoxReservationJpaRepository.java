@@ -21,4 +21,6 @@ public interface SurpriseBoxReservationJpaRepository
     List<SurpriseBoxReservationEntity> findByStatusAndExpiresAtBefore(
             ReservationStatus status, Instant before
     );
+
+    List<SurpriseBoxReservationEntity> findByOrderId(UUID orderId);
 }
